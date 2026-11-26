@@ -666,19 +666,26 @@ async def api_save_user_config(payload: dict[str, Any]) -> dict:
 
 
 def extract_amazon_asin(url: str) -> Optional[str]:
-    """Extract 10-character Amazon ASIN from path or query parameters."""
+    """Extract 10-character Amazon ASIN from path, query parameters, or bare ASIN."""
     if not url:
         return None
-    # 1. Path pattern: /dp/ASIN, /gp/product/ASIN, /gp/aw/d/ASIN, /product/ASIN, /d/ASIN, /deal/ASIN, /ASIN/ASIN
-    m = re.search(r"/(?:dp|product|gp/product|gp/aw/d|d|deal|ASIN)/([a-zA-Z0-9]{10})(?:[/?#&]|$)", url, re.IGNORECASE)
+    trimmed = url.strip()
+    if re.fullmatch(r"B0[a-zA-Z0-9]{8}", trimmed, re.IGNORECASE):
+        return trimmed.upper()
+    # 1. Path pattern: /dp/ASIN, /gp/product/ASIN, /gp/aw/d/ASIN, /gp/offer-listing/ASIN, /exec/obidos/ASIN/ASIN, etc.
+    m = re.search(
+        r"/(?:dp|product|gp/product|gp/aw/d|gp/offer-listing|exec/obidos/ASIN|aw/d|d|deal|ASIN)/([a-zA-Z0-9]{10})(?:[/?#&]|$)",
+        trimmed,
+        re.IGNORECASE,
+    )
     if m:
         return m.group(1).upper()
     # 2. Query param: pd_rd_i=ASIN, asin=ASIN, creativeASIN=ASIN
-    m = re.search(r"[?&](?:pd_rd_i|asin|creativeasin)=([a-zA-Z0-9]{10})(?:[&#]|$)", url, re.IGNORECASE)
+    m = re.search(r"[?&](?:pd_rd_i|asin|creativeasin)=([a-zA-Z0-9]{10})(?:[&#]|$)", trimmed, re.IGNORECASE)
     if m:
         return m.group(1).upper()
-    # 3. Direct B0-prefixed ASIN segment in path
-    m = re.search(r"/(B0[a-zA-Z0-9]{8})(?:[/?#&]|$)", url, re.IGNORECASE)
+    # 3. Direct B0-prefixed ASIN segment in path (e.g. https://amzn.to/B0FM3MJCF3)
+    m = re.search(r"/(B0[a-zA-Z0-9]{8})(?:[/?#&]|$)", trimmed, re.IGNORECASE)
     if m:
         return m.group(1).upper()
     return None
@@ -1037,17 +1044,31 @@ async def unshorten_url(url: str) -> str:
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
+    orig_asin = extract_amazon_asin(url) if is_amazon_url(url) else None
     resolved = url
 
-    # Method 1: aiohttp with allow_redirects=True (HEAD first, then GET)
+    def _is_useless_amazon_root(cand: str) -> bool:
+        try:
+            cp = urlparse(cand)
+            return is_amazon_url(cand) and cp.path.strip("/") == "" and not extract_amazon_asin(cand)
+        except Exception:
+            return False
+
+    # Method 1: aiohttp with allow_redirects=True (HEAD first, then GET if needed)
     try:
         connector = aiohttp.TCPConnector(ssl=False)
-        timeout = aiohttp.ClientTimeout(total=4.0, connect=1.5, sock_read=2.5)
+        timeout = aiohttp.ClientTimeout(total=4.5, connect=1.5, sock_read=3.0)
         async with aiohttp.ClientSession(headers=headers, connector=connector, timeout=timeout) as session:
             try:
                 async with session.head(url, allow_redirects=True) as resp:
                     final_url = str(resp.url)
-                    if final_url and final_url.startswith("http") and final_url != url:
+                    if (
+                        final_url
+                        and final_url.startswith("http")
+                        and final_url != url
+                        and resp.status < 400
+                        and not _is_useless_amazon_root(final_url)
+                    ):
                         resolved = final_url
             except Exception:
                 pass
@@ -1055,14 +1076,37 @@ async def unshorten_url(url: str) -> str:
             if resolved == url:
                 async with session.get(url, allow_redirects=True) as resp:
                     final_url = str(resp.url)
-                    if final_url and final_url.startswith("http") and final_url != url:
+                    loc = resp.headers.get("location", "")
+                    if loc.startswith("http") and not _is_useless_amazon_root(loc):
+                        resolved = loc
+                    elif final_url and final_url.startswith("http") and final_url != url and not _is_useless_amazon_root(final_url):
                         resolved = final_url
-                    elif "location" in resp.headers:
-                        loc = resp.headers["location"]
-                        if loc.startswith("http"):
-                            resolved = loc
+                        # If Amazon returned an intermediate page without ASIN in URL, inspect canonical/og:url
+                        if is_amazon_url(final_url) and not extract_amazon_asin(final_url) and resp.status == 200:
+                            try:
+                                chunk = await resp.content.read(65536)
+                                html_snippet = chunk.decode("utf-8", errors="ignore")
+                                m_canon = re.search(
+                                    r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\'](https?://[^"\']+)["\']',
+                                    html_snippet,
+                                    re.I,
+                                ) or re.search(
+                                    r'<meta[^>]+property=["\']og:url["\'][^>]+content=["\'](https?://[^"\']+)["\']',
+                                    html_snippet,
+                                    re.I,
+                                )
+                                if m_canon and extract_amazon_asin(m_canon.group(1)):
+                                    resolved = m_canon.group(1)
+                            except Exception:
+                                pass
     except Exception as e:
         log.warning("aiohttp unshorten error for %s: %s", url, e)
+
+    # Canonicalize any resolved Amazon product URL to Indian storefront (amazon.in/dp/<ASIN>)
+    if is_amazon_url(resolved) or orig_asin:
+        res_asin = extract_amazon_asin(resolved) or orig_asin
+        if res_asin:
+            resolved = f"https://www.amazon.in/dp/{res_asin}"
 
     _RESOLVED_CACHE[url] = resolved
     if len(_RESOLVED_CACHE) > 5000:
@@ -1183,8 +1227,13 @@ def to_cuelinks(url: str, sub_id: str = "", user_id: Optional[str] = None) -> st
 
 
 def is_amazon_url(url: str) -> bool:
+    if not url:
+        return False
+    trimmed = url.strip()
+    if re.fullmatch(r"B0[a-zA-Z0-9]{8}", trimmed, re.IGNORECASE):
+        return True
     try:
-        host = urlparse(url).netloc.lower().split(":")[0]
+        host = urlparse(trimmed).netloc.lower().split(":")[0]
         amazon_hosts = (
             "amazon.in", "amazon.com", "amazn.lt", "amzn.to", "amzn.in",
             "a.co", "amzn.cl", "amzn.eu", "amazon.co.uk", "amazon.de"
@@ -1202,34 +1251,34 @@ def build_intelligent_amazon_url(
     sub_id: Optional[str] = None,
 ) -> str:
     """Intelligent Amazon Link Builder:
+    Always builds canonical Indian Amazon URL (https://www.amazon.in/dp/<ASIN>?tag=...)
+    and NEVER prepends https://amzn.to/ to an ASIN.
     IF customAmazonTag exists and is non-empty:
-      Format URL: ${cleanUrl}?tag=${customAmazonTag}
+      ?tag=${customAmazonTag}
     ELSE:
-      Format URL: ${cleanUrl}?tag=${AMAZON_ASSOCIATE_TAG || 'kamaikaro02-21'}&ascsubtag=${userSubId}
+      ?tag=${AMAZON_ASSOCIATE_TAG || 'kamaikaro02-21'}&ascsubtag=${userSubId}
     """
     clean_tag = clean_amazon_associate_tag(custom_amazon_tag or "")
     asin = extract_amazon_asin(url) or (extract_amazon_asin(fallback_url) if fallback_url else None)
 
     if clean_tag:
-        if asin:
-            return clean_url_formatting(f"https://www.amazon.in/dp/{asin}?tag={clean_tag}")
-        clean = strip_affiliate_params(clean_url_formatting(url))
-        p = urlparse(clean)
-        domain = "www.amazon.in" if "amazon" in p.netloc.lower() else (p.netloc or "www.amazon.in")
-        clean_path = re.sub(r"/ref=[^/?#]+", "", p.path)
-        return clean_url_formatting(f"https://{domain}{clean_path}?tag={clean_tag}")
+        tag_query = f"tag={clean_tag}"
+    else:
+        master_tag = clean_amazon_associate_tag(AMAZON_ASSOCIATE_TAG) or "kamaikaro02-21"
+        effective_sub_id = resolve_compact_sub_id(sub_id=sub_id, user_id=user_id)
+        tag_query = f"tag={master_tag}&ascsubtag={effective_sub_id}"
 
-    # Fallback to Master Tag with compact user tracking ascsubtag (e.g. dgu4Ci_tg)
-    master_tag = clean_amazon_associate_tag(AMAZON_ASSOCIATE_TAG) or "kamaikaro02-21"
-    effective_sub_id = resolve_compact_sub_id(sub_id=sub_id, user_id=user_id)
     if asin:
-        return clean_url_formatting(f"https://www.amazon.in/dp/{asin}?tag={master_tag}&ascsubtag={effective_sub_id}")
+        return clean_url_formatting(f"https://www.amazon.in/dp/{asin}?{tag_query}")
 
     clean = strip_affiliate_params(clean_url_formatting(url))
     p = urlparse(clean)
-    domain = "www.amazon.in" if "amazon" in p.netloc.lower() else (p.netloc or "www.amazon.in")
-    clean_path = re.sub(r"/ref=[^/?#]+", "", p.path)
-    return clean_url_formatting(f"https://{domain}{clean_path}?tag={master_tag}&ascsubtag={effective_sub_id}")
+    netloc_lower = p.netloc.lower()
+    domain = "www.amazon.in" if ("amazon" in netloc_lower or not netloc_lower) else p.netloc
+    clean_path = re.sub(r"/ref=[^/?#]+", "", p.path) or "/"
+    sep = "&" if p.query else "?"
+    base = f"https://{domain}{clean_path}" + (f"?{p.query}" if p.query else "")
+    return clean_url_formatting(f"{base}{sep}{tag_query}")
 
 
 def to_amazon_affiliate_url(
@@ -1635,39 +1684,39 @@ def get_branded_shortlink(
     target_url: str = "",
     slug: Optional[str] = None,
 ) -> str:
-    """Generate or retain clean store-branded short URL format for the message body:
-    - Amazon: https://amazn.lt/{slug} or https://amzn.to/{slug} (or retained original)
+    """Generate or retain clean store URL format for the message body:
+    - Amazon: https://www.amazon.in/dp/{ASIN} (never amzn.to or amazn.lt)
     - Flipkart: https://fkrt.co/{slug}
     - Myntra: https://myntr.in/{slug}
-    - Shopsy: https://fkrt.co/{slug} or https://shopsy.in/{slug}
-    - Others: https://kamaikaro.in/l/{slug} or https://amazn.lt/{slug}
+    - Shopsy: https://fkrt.co/{slug}
+    - Others: https://kamaikaro.in/{slug}
     """
-    # 1. If original URL was already a branded shortlink, retain it directly
+    store_lower = (store or "").lower()
+    if "amazon" in store_lower or "amz" in store_lower or is_amazon_url(target_url or original_url):
+        asin = extract_amazon_asin(target_url) or extract_amazon_asin(original_url)
+        if asin:
+            return f"https://www.amazon.in/dp/{asin}"
+        return clean_url_formatting(target_url or original_url)
+
+    # 1. If original non-Amazon URL was already a branded shortlink, retain it directly
     if original_url and is_branded_shortlink(original_url):
         return original_url.strip()
 
     # 2. Extract or generate slug if not provided
     if not slug:
         check_url = target_url or original_url
-        m_amz = re.search(r'(?:/dp/|/gp/product/|/d/|asin=)([A-Z0-9]{10})', check_url, re.I)
-        if m_amz:
-            slug = m_amz.group(1)[-6:].lower()
+        m_fk = re.search(r'itm[a-z0-9]{6,16}', check_url, re.I)
+        if m_fk:
+            slug = m_fk.group(0)[-6:].lower()
         else:
-            m_fk = re.search(r'itm[a-z0-9]{6,16}', check_url, re.I)
-            if m_fk:
-                slug = m_fk.group(0)[-6:].lower()
-            else:
-                slug = hashlib.md5((check_url or "deal").encode("utf-8")).hexdigest()[:6]
+            slug = hashlib.md5((check_url or "deal").encode("utf-8")).hexdigest()[:6]
 
-    store_lower = (store or "").lower()
-    if "amazon" in store_lower or "amz" in store_lower:
-        return f"https://amazn.lt/{slug}"
-    elif "flipkart" in store_lower or "shopsy" in store_lower:
+    if "flipkart" in store_lower or "shopsy" in store_lower:
         return f"https://fkrt.co/{slug}"
     elif "myntra" in store_lower:
         return f"https://myntr.in/{slug}"
     else:
-        return f"https://amazn.lt/{slug}"
+        return f"https://kamaikaro.in/{slug}"
 
 
 def get_native_deal_link(
@@ -1678,33 +1727,22 @@ def get_native_deal_link(
     target_url: str = "",
     user_sub_id: str = "",
     custom_amazon_tag: str = "",
+    user_id: Optional[str] = None,
 ) -> str:
-    """Generate a native store-branded plain-text shortlink with tracking baked in.
-    Zero kamaikaro.in domain. Visible URL = actual destination.
-
-    - Amazon: amzn.to/{ASIN}?tag={tag}&ascsubtag={subid}
-      (amzn.to accepts query params and passes them through to Amazon)
-    - Flipkart: fkrt.co/{slug}  (retained original if branded, else converted_url)
-    - Myntra: myntr.in/{slug}  (retained original if branded, else converted_url)
-    - Others: original branded shortlink or converted_url
+    """Generate canonical Indian deal link with tracking baked in:
+    - Amazon: https://www.amazon.in/dp/{ASIN}?tag={tag}&ascsubtag={subid}
+      (NEVER builds amzn.to/{ASIN} or amazon.com/{ASIN})
+    - Non-Amazon: Cuelinks monetized tracking URL
     """
-    # ------------------------------------------------------------------ #
-    # Amazon: build amzn.to/{ASIN}?tag=...&ascsubtag=...                 #
-    # amzn.to shortlinks accept and preserve query parameters            #
-    # ------------------------------------------------------------------ #
     if is_amz or "amazon" in (store or "").lower():
-        asin = (
-            extract_amazon_asin(converted_url)
-            or extract_amazon_asin(target_url)
-            or extract_amazon_asin(original_url)
+        best_url = converted_url or target_url or original_url
+        return build_intelligent_amazon_url(
+            best_url,
+            custom_amazon_tag=custom_amazon_tag,
+            user_id=user_id,
+            fallback_url=target_url or original_url,
+            sub_id=user_sub_id,
         )
-        master_tag = clean_amazon_associate_tag(AMAZON_ASSOCIATE_TAG) or "kamaikaro02-21"
-        use_tag = clean_amazon_associate_tag(custom_amazon_tag) or master_tag
-        sub_part = f"&ascsubtag={user_sub_id}" if (not custom_amazon_tag and user_sub_id) else ""
-        if asin:
-            return f"https://amzn.to/{asin}?tag={use_tag}{sub_part}"
-        # Fallback: return converted_url which already has correct params
-        return clean_url_formatting(converted_url) if converted_url else original_url
 
     # ------------------------------------------------------------------ #
     # Non-Amazon: Affiliate Conversion Pipeline                           #
@@ -1758,8 +1796,9 @@ async def build_inbody_deal_caption(
     user_id: Optional[str] = None,
     custom_amazon_tag: str = "",
 ) -> str:
-    """Format deal post with native store-branded plain-text shortlinks (Zero Warning Popup, Zero Buttons):
-    - Amazon: 🔗 https://amzn.to/{ASIN}?tag=kamaikaro02-21&ascsubtag={subid} (100% UNTOUCHED)
+    """Format deal post with clean plain-text links (Zero Warning Popup, Zero Buttons):
+    - Amazon: 🔗 https://www.amazon.in/dp/{ASIN}?tag=kamaikaro02-21&ascsubtag={subid}
+      (Canonical Indian store URL; NEVER amzn.to/{ASIN} or amazon.com/{ASIN})
     - Non-Amazon: Compact Kamaikaro shortlink (e.g. https://kamaikaro.in/{slug})
     - Non-Amazon Fallback: Direct tracking URL as a PLAIN URL (NEVER bare HTML like <a href=...>)
     - Preserves category / product labels (e.g. 'Men : https://...')
@@ -1892,7 +1931,7 @@ async def build_inbody_deal_caption(
         if is_amz:
             deal_url = get_native_deal_link(
                 store=store, is_amz=is_amz, original_url=orig, converted_url=conv,
-                target_url=target_url, user_sub_id=effective_sub, custom_amazon_tag=custom_amazon_tag,
+                target_url=target_url, user_sub_id=effective_sub, custom_amazon_tag=custom_amazon_tag, user_id=user_id,
             )
         else:
             # Non-Amazon affiliate conversion:
@@ -1959,7 +1998,7 @@ async def build_inbody_deal_caption(
                 if is_amz:
                     deal_url = get_native_deal_link(
                         store=store, is_amz=is_amz, original_url=orig, converted_url=conv,
-                        target_url=target_url, user_sub_id=effective_sub, custom_amazon_tag=custom_amazon_tag,
+                        target_url=target_url, user_sub_id=effective_sub, custom_amazon_tag=custom_amazon_tag, user_id=user_id,
                     )
                 else:
                     if orig in short_url_map and short_url_map[orig]:
@@ -1995,7 +2034,7 @@ async def build_inbody_deal_caption(
             if is_amz:
                 deal_url = get_native_deal_link(
                     store=store, is_amz=is_amz, original_url=orig, converted_url=conv,
-                    target_url=target_url, user_sub_id=effective_sub, custom_amazon_tag=custom_amazon_tag,
+                    target_url=target_url, user_sub_id=effective_sub, custom_amazon_tag=custom_amazon_tag, user_id=user_id,
                 )
             else:
                 if orig in short_url_map and short_url_map[orig]:
@@ -2056,6 +2095,18 @@ async def build_inbody_deal_caption(
         r"https?://(?:www\.)?(?:kamaikaro\.in/api/r\?[^\s\)\<\>]+|linksredirect\.com/[^\s\)\<\>]+)",
         _sanitize_raw_url_match,
         caption,
+    )
+    # Guardrail: Never output synthetic amzn.to/<ASIN> or amazn.lt/<ASIN> in final caption
+    caption = re.sub(
+        r"https?://(?:www\.)?(?:amzn\.to|amazn\.lt)/(B0[A-Z0-9]{8})(?:[?#][^\s\)\<\>]*)?",
+        lambda m: build_intelligent_amazon_url(
+            m.group(0),
+            custom_amazon_tag=custom_amazon_tag,
+            user_id=user_id,
+            sub_id=effective_sub,
+        ),
+        caption,
+        flags=re.IGNORECASE,
     )
 
     # Ensure clean paragraph separation and formatting
@@ -4906,6 +4957,8 @@ async def handle_user_incoming_url(message: Message, state: FSMContext = None) -
         return
 
     urls = extract_deal_urls(raw_text)
+    if not urls and re.fullmatch(r"B0[A-Z0-9]{8}", raw_text, re.IGNORECASE):
+        urls = [f"https://www.amazon.in/dp/{raw_text.upper()}"]
     if not urls:
         return
 
