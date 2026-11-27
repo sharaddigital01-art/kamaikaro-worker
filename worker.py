@@ -77,7 +77,7 @@ CUELINKS_PUB_ID = CUELINKS_CID  # backwards-compatible alias
 CUELINKS_CHNL_ID = (
     os.getenv("CUELINKS_CHNL_ID", "")
     or os.getenv("CUELINKS_CHANNEL_ID", "")
-    or "332862"
+    or "333519"
 ).strip()
 CUELINKS_CHANNEL_ID = CUELINKS_CHNL_ID  # backwards-compatible alias
 
@@ -98,7 +98,7 @@ def get_cuelinks_chnl_id() -> str:
         os.getenv("CUELINKS_CHNL_ID", "")
         or os.getenv("CUELINKS_CHANNEL_ID", "")
         or CUELINKS_CHNL_ID
-        or "332862"
+        or "333519"
     ).strip()
 SYNC_INTERVAL = int(os.getenv("CONFIG_SYNC_INTERVAL", "60"))
 HTTP_TIMEOUT = int(os.getenv("HTTP_TIMEOUT", "20"))
@@ -1014,13 +1014,36 @@ def strip_affiliate_params(url: str) -> str:
     try:
         p = urlparse(url)
         drop = {
+            # Amazon / generic affiliate params
             "tag", "affid", "aff_id", "affextparam1", "affextparam2",
+            # UTM params (also caught by prefix check below)
             "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
-            "subid", "cid", "ref", "ref_", "linkcode", "linkid", "ascsubtag",
+            # Cuelinks / sub-id params that belong to OTHER publishers
+            "subid", "subid1", "sub_id", "sub_id1", "cid", "chnl_id",
+            "ref", "ref_", "linkcode", "linkid", "ascsubtag",
             "creative", "camp", "creativeasin", "tag_id", "source", "share_tag",
+            "referer", "rf",
+            # Flipkart tracking params
+            "iid", "ssid", "srno", "fm", "ppt", "ppn",
+            # Social & ad-platform click IDs (parity with kamai GLOBAL_STRIP)
+            "fbclid", "gclid", "msclkid", "dclid", "igshid", "yclid",
+            # Affiliate network attribution params (Impact, Rakuten, CJ, etc.)
+            "irclickid", "ranmid", "raneaid", "ransiteid", "clickid", "click_id",
+            # Mailchimp campaign tracking
+            "mc_cid", "mc_eid",
+            # Misc publisher / sub-network IDs
+            "pub_id", "publisher_id", "cmpid",
         }
-        q = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
-             if k.lower() not in drop and not k.lower().startswith("utm_") and not k.lower().startswith("aff_")]
+        q = [
+            (k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
+            if k.lower() not in drop
+            and not k.lower().startswith("utm_")
+            and not k.lower().startswith("aff")
+            and not k.lower().startswith("subid")
+            and not k.lower().startswith("sub_id")
+            and not k.lower().startswith("otracker")
+            and not k.lower().startswith("pf_rd_")
+        ]
         clean_path = re.sub(r"/ref=[^/?#]+", "", p.path)
         return urlunparse(p._replace(path=clean_path, query=urlencode(q)))
     except Exception:
@@ -1218,11 +1241,12 @@ def to_cuelinks(url: str, sub_id: str = "", user_id: Optional[str] = None) -> st
     # Step B: Wrap the clean merchant URL inside OUR Cuelinks affiliate redirector
     cid = get_cuelinks_cid()
     chnl_id = get_cuelinks_chnl_id()
-    compact_sub_id = resolve_compact_sub_id(sub_id=sub_id, user_id=user_id)
+    compact_sub_id = re.sub(r"[^A-Za-z0-9_-]", "", resolve_compact_sub_id(sub_id=sub_id, user_id=user_id))[:50]
+    encoded_sub = urllib.parse.quote_plus(compact_sub_id)
     encoded_target_url = urllib.parse.quote_plus(clean)
 
-    raw_cuelink = f"https://linksredirect.com/?cid={cid}&chnl_id={chnl_id}&subid={compact_sub_id}&url={encoded_target_url}"
-    log.info("[CUELINKS_MONETIZED] subid=%s -> cid=%s -> target=%s", compact_sub_id, cid, clean[:50])
+    raw_cuelink = f"https://linksredirect.com/?cid={cid}&chnl_id={chnl_id}&subid={encoded_sub}&url={encoded_target_url}"
+    log.info("[CUELINKS_MONETIZED] subid=%s -> cid=%s -> chnl=%s -> target=%s", compact_sub_id, cid, chnl_id, clean[:50])
     return clean_url_formatting(raw_cuelink)
 
 
@@ -1309,6 +1333,19 @@ def get_shorten_semaphore() -> asyncio.Semaphore:
     return _SHORTEN_SEMAPHORE
 
 
+def _ensure_cuelinks_destination(
+    clean_orig: str,
+    clean_target: str,
+    compact_sub: str,
+    user_id: Optional[str] = None,
+) -> tuple[str, str]:
+    """Ensure non-Amazon destinations are always wrapped via our Cuelinks CID/channel and user subid."""
+    if is_amazon_url(clean_target) or is_amazon_url(clean_orig):
+        return clean_orig, clean_target
+    wrapped = to_cuelinks(clean_target or clean_orig, sub_id=compact_sub, user_id=user_id)
+    return wrapped, wrapped
+
+
 async def direct_supabase_create_shortlink(
     original_url: str,
     target_url: str,
@@ -1327,15 +1364,7 @@ async def direct_supabase_create_shortlink(
         return None
 
     compact_sub = resolve_compact_sub_id(sub_id=sub_id, user_id=user_id) if (sub_id or user_id) else ""
-
-    # Step C: For non-Amazon deals, ensure destination is 100% Cuelinks affiliate link
-    is_amz = is_amazon_url(clean_target) or is_amazon_url(clean_orig)
-    if not is_amz:
-        clean_dest = unwrap_nested_tracking_url(clean_target or clean_orig)
-        if "linksredirect.com" not in clean_dest:
-            clean_dest = to_cuelinks(clean_dest, sub_id=compact_sub, user_id=user_id)
-        clean_target = clean_dest
-        clean_orig = clean_dest
+    clean_orig, clean_target = _ensure_cuelinks_destination(clean_orig, clean_target, compact_sub, user_id)
 
     slug = generate_short_slug(6)
 
@@ -1400,15 +1429,7 @@ async def _background_persist_shortlink(
         return False
 
     compact_sub = resolve_compact_sub_id(sub_id=sub_id, user_id=user_id) if (sub_id or user_id) else ""
-
-    # Step C: For non-Amazon deals, ensure destination is 100% Cuelinks affiliate link
-    is_amz = is_amazon_url(clean_target) or is_amazon_url(clean_orig)
-    if not is_amz:
-        clean_dest = unwrap_nested_tracking_url(clean_target or clean_orig)
-        if "linksredirect.com" not in clean_dest:
-            clean_dest = to_cuelinks(clean_dest, sub_id=compact_sub, user_id=user_id)
-        clean_target = clean_dest
-        clean_orig = clean_dest
+    clean_orig, clean_target = _ensure_cuelinks_destination(clean_orig, clean_target, compact_sub, user_id)
 
     # 1. Supabase direct
     if SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY:
@@ -1493,15 +1514,7 @@ async def api_shorten_link(
         return None
 
     compact_sub_id = resolve_compact_sub_id(sub_id=sub_id, user_id=user_id)
-
-    # Step C: For non-Amazon deals, ensure destination is 100% Cuelinks affiliate link
-    is_amz = is_amazon_url(clean_target) or is_amazon_url(clean_orig)
-    if not is_amz:
-        clean_dest = unwrap_nested_tracking_url(clean_target or clean_orig)
-        if "linksredirect.com" not in clean_dest:
-            clean_dest = to_cuelinks(clean_dest, sub_id=compact_sub_id, user_id=user_id)
-        clean_target = clean_dest
-        clean_orig = clean_dest
+    clean_orig, clean_target = _ensure_cuelinks_destination(clean_orig, clean_target, compact_sub_id, user_id)
 
     cache_key = f"{clean_target}_{compact_sub_id}"
     if cache_key in _SHORTEN_CACHE:
@@ -1640,12 +1653,9 @@ def ensure_clean_deal_url(
         short_url = f"https://kamaikaro.in/{slug}"
         try:
             compact_sub = resolve_compact_sub_id(sub_id=sub_id, user_id=user_id)
-            # Step C: Ensure destination is 100% Cuelinks affiliate link
+            # Step C: Ensure destination is 100% our Cuelinks affiliate link with user's subid
             unwrapped = unwrap_nested_tracking_url(clean)
-            if "linksredirect.com" in unwrapped:
-                cuelink_dest = unwrapped
-            else:
-                cuelink_dest = to_cuelinks(unwrapped, sub_id=compact_sub, user_id=user_id)
+            cuelink_dest = to_cuelinks(unwrapped, sub_id=compact_sub, user_id=user_id)
             asyncio.create_task(_background_persist_shortlink(
                 slug=slug,
                 original_url=cuelink_dest,
@@ -1755,7 +1765,7 @@ def get_native_deal_link(
         return wrap_fast_redirect_url(converted_url, user_sub_id)
 
     raw_url = target_url or original_url
-    cuelinks_url = to_cuelinks(raw_url, user_sub_id)
+    cuelinks_url = to_cuelinks(raw_url, user_sub_id, user_id=user_id)
     return wrap_fast_redirect_url(cuelinks_url, user_sub_id)
 
 
@@ -2076,10 +2086,7 @@ async def build_inbody_deal_caption(
         slug = generate_short_slug(6)
         try:
             unwrapped = unwrap_nested_tracking_url(raw_u)
-            if "linksredirect.com" in unwrapped:
-                cuelink_dest = unwrapped
-            else:
-                cuelink_dest = to_cuelinks(unwrapped, sub_id=effective_sub, user_id=user_id)
+            cuelink_dest = to_cuelinks(unwrapped, sub_id=effective_sub, user_id=user_id)
             asyncio.create_task(_background_persist_shortlink(
                 slug=slug,
                 original_url=cuelink_dest,
@@ -2567,7 +2574,7 @@ async def convert_text(
                         )
                     )
                 elif fb_sub_id:
-                    fb_url = clean_url_formatting(to_cuelinks(u, fb_sub_id))
+                    fb_url = clean_url_formatting(to_cuelinks(u, fb_sub_id, user_id=user_id))
                 else:
                     fb_url = clean_url_formatting(u)
                 text = text.replace(u, f"[Buy Now / View Deal](<{fb_url}>)")

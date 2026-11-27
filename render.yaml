@@ -20,7 +20,7 @@ services:
       - key: CUELINKS_PUB_ID
         value: "282274"
       - key: CUELINKS_CHNL_ID
-        value: "332862"
+        value: "333519"
       - key: BASE_WEB_URL
         value: https://kamai-three.vercel.app
       - key: CONFIG_SYNC_INTERVAL
